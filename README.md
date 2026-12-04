@@ -87,8 +87,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ```bash
 python3 scripts/self_test.py            # 核心状态机 77 项断言，仅用标准库
-python3 -m pytest tests/ -q             # FastAPI 接口层 9 项测试（需 requirements-dev）
+python3 -m pytest tests/ -q             # FastAPI 接口层 13 项测试（需 requirements-dev）
 python3 scripts/api_smoke.py http://127.0.0.1:8000   # 对运行中的服务做 54 项 HTTP 冒烟
+python3 scripts/handover_smoke.py http://127.0.0.1:8000  # 连推中重置交接 11 项 HTTP 断言
 ```
 
 ## 4. API 一览
@@ -99,17 +100,33 @@ python3 scripts/api_smoke.py http://127.0.0.1:8000   # 对运行中的服务做 
 | GET | `/health` | 健康检查 |
 | GET | `/config` | 读取当前参数 |
 | PUT | `/config` | 设置 `buffer_capacity` / `trigger_ticks` / `recovery_ticks`（返回完整快照） |
-| POST | `/reset` | 重置会话（可在 body 带 `config` 同时写入参数） |
+| POST | `/reset` | 重置会话（可在 body 带 `config` 同时写入参数；**当前拍结束后生效**，连推剩余拍被跳过） |
 | POST | `/frames` | 提交单帧 `{number, kind}`，`kind` 为 `storage` / `management` |
 | POST | `/frames/batch` | 批量提交 `{frames: [...]}` |
 | GET | `/frames` | 帧记录，可按 `kind` / `status` / `number` 过滤 |
 | GET | `/frames/{number}` | 单帧完整记录 |
 | POST | `/storage/pause` | 设定/续延存储级暂停 `{duration_ticks?: n}`；省略/null = 无限暂停 |
 | POST | `/storage/resume` | 显式解除存储级暂停 |
-| POST | `/tick?count=1` | 推进拍（默认 1 拍，可连推最多 1000 拍），返回每拍报告与快照 |
+| POST | `/tick?count=1` | 推进拍（默认 1 拍，可连推最多 1000 拍），返回每拍报告与快照；被重置中止时带 `aborted=true` |
 | POST | `/isolation/discard-storage` | 隔离态丢弃积压：`{count?: n}`（最老 N）或 `{numbers: [...]}`；都省略 = 全部 |
 | GET | `/state` | 隔离状态、暂停状态、两级占用、队列编号、计时进度、计数、上一拍报告 |
 | GET | `/events?limit=200` | 事件时间线（暂停、发送、拒收、丢弃、触发、恢复、重置等） |
+
+### 连推与重置的交接
+
+- **重置在当前拍结束后生效**：`POST /tick?count=N` 连推期间发起 `POST /reset`，重置
+  不会等整批跑完——当前这一拍迁移完成后立即生效，连推剩余的拍被跳过；重置立刻返回
+  第 0 拍快照。
+- **被中止的推进仍完整回报**：HTTP 200，字段为
+  `advanced`（已完成的拍数）、`reports`（已完成的各拍报告）、
+  `state`（重置前的状态快照），并附 `aborted: true`、`abort_reason: "session_reset"`。
+- **重置时排队的旧推进请求被取消**：重置前已到达、还在等批次锁的 `/tick`
+  返回 `advanced=0`、`reports=[]`、`aborted=true` 与该旧会话的重置前快照，
+  绝不给新会话加拍。
+- **重置后立即可复用帧号**：重置回包一到即可用旧会话用过的帧号提交新帧、推进新会话，
+  无需等待旧推进回包。
+- **无重置时**：多个推进请求依次整批执行（不交叉），回包保持原格式
+  `{advanced, reports, state}`，`aborted` 字段不出现。
 
 帧记录字段：`number, kind, submit_seq, status(queued|sent|rejected|dropped),
 submitted_tick, resolved_tick, reason, detail`。
@@ -179,6 +196,26 @@ curl -s "$BASE/frames?status=sent"     | python3 -m json.tool
 curl -s "$BASE/events?limit=500"       | python3 -m json.tool
 ```
 
+### 连推中取消（值班员场景）
+
+```bash
+BASE=http://localhost:8000
+curl -s -X POST "$BASE/reset" -H 'Content-Type: application/json' \
+  -d '{"config":{"buffer_capacity":8,"trigger_ticks":3,"recovery_ticks":3}}' >/dev/null
+for n in 1 2 3; do curl -s -X POST "$BASE/frames" -H 'Content-Type: application/json' \
+  -d "{\"number\":$n,\"kind\":\"storage\"}" >/dev/null; done
+curl -s -X POST "$BASE/storage/pause" -H 'Content-Type: application/json' -d '{"duration_ticks":9}' >/dev/null
+
+# 连推 1000 拍（终端 A）；趁它还在跑，终端 B 执行重置
+curl -s -X POST "$BASE/tick?count=1000" | python3 -m json.tool
+# 终端 B：
+curl -s -X POST "$BASE/reset" -H 'Content-Type: application/json' \
+  -d '{"config":{"buffer_capacity":8,"trigger_ticks":3,"recovery_ticks":3}}' | python3 -m json.tool
+# 终端 A 的回包示例：advanced=已完成拍数（小于 1000），aborted=true，
+# abort_reason="session_reset"，state 为重置前快照（tick=advanced）。
+# 重置回包 tick=0；随后即可复用帧号 1 提交新帧，并推进新会话。
+```
+
 ## 6. 目录结构
 
 ```
@@ -194,9 +231,11 @@ curl -s "$BASE/events?limit=500"       | python3 -m json.tool
 │   └── main.py               # FastAPI 路由、异常映射、线程锁
 ├── scripts/
 │   ├── self_test.py          # 核心自测（77 项断言，含两个必测场景）
-│   └── api_smoke.py          # 对运行中服务的 HTTP 端到端冒烟（54 项断言）
+│   ├── api_smoke.py          # 对运行中服务的 HTTP 端到端冒烟（54 项断言）
+│   └── handover_smoke.py     # 连推中重置 + 重置后复用帧号 HTTP 并发验证（11 项断言）
 ├── tests/
-│   └── test_api.py           # TestClient 接口测试（9 项）
+│   ├── test_api.py           # TestClient 接口测试（9 项）
+│   └── test_tick_reset_handover.py  # 连推/重置交接并发测试（4 项）
 ├── README.md
 └── DELIVERY.md               # 交付核对：已实现 / 已验证 / 待补事项
 ```

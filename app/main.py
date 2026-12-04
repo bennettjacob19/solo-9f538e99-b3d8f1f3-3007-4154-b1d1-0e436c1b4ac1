@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 from typing import Literal, Optional
 
-from fastapi import Body, FastAPI, Query
+from fastapi import Body, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
@@ -31,8 +31,168 @@ from app.sim import (
 )
 
 sim = Simulation()
-# 同步核心 + 同步路由（线程池执行），用可重入锁保证一次演练操作的原子性。
-lock = threading.RLock()
+
+
+class SessionRuntime:
+    """协调 ``POST /tick`` 连推与 ``POST /reset`` 的交接。
+
+    设计要点：
+
+    * **拍级状态锁** ``lock``：单拍内状态迁移原子；连推时每拍结束后释放，
+      因此重置可以插进两拍之间，在**当前拍结束之后**生效。
+    * **批次锁** ``batch_lock``：无重置时，一个连推请求整批持锁，多个推进请求
+      严格依次执行（不会交叉加拍），回包保持原格式。
+    * **会话时代号** ``epoch``：每次重置落库后 +1。推进请求在进入时记录自己的
+      epoch，之后一旦发现 epoch 变化即中止，保证旧请求绝不会给新会话加拍。
+    * **重置意向** ``reset_waiters``：重置请求一到达就计数（不等待长批次），推进
+      循环在每拍前检查并立即中止；重置随后按批次顺序取得状态锁，抓取重置前快照、
+      清空会话、递增 epoch，最后返回第 0 拍快照。计数在 epoch 递增时回落，因此
+      早于重置落库到达的推进请求一律作废，晚于重置落库到达的请求正常排队。
+    """
+
+    def __init__(self, simulation: Simulation) -> None:
+        self.sim = simulation
+        # 拍级状态锁（可重入，供单步操作与每拍迁移使用）。
+        self.lock = threading.RLock()
+        # 连推批次锁：保证无重置时推进请求依次执行、不交叉；重置也在此排队，
+        # 从而「当前拍结束后」才落地。
+        self._batch_lock = threading.Lock()
+        # 协调锁：只保护 epoch / 重置意向 / 重置前快照，临界区极短。
+        # 用可重入锁：判定函数可能在同一调用链里再次读取协调状态。
+        # 锁序约定：先 ``lock``（拍级状态锁）再 ``_ctl``；``_batch_lock`` 最外层。
+        self._ctl = threading.RLock()
+        self._epoch = 0
+        # 尚未落库的重置请求数：>0 表示有重置在途，推进循环必须中止剩余拍。
+        self._reset_waiters = 0
+        # 重置串行锁：多个并发重置按到达顺序逐个落库。
+        self._reset_lock = threading.Lock()
+        # 每个旧会话（epoch）在重置前的状态快照，供被取消的旧推进请求回报。
+        self._pre_reset_snapshots: dict[int, dict] = {}
+
+    # ------------------------------------------------------------------ reset
+    def reset(self, new_config: Optional[Config] = None) -> dict:
+        """请求并执行重置；等待当前拍结束后生效，返回第 0 拍快照。
+
+        先登记重置意向（不持有拍级状态锁，因此不会等整个连推批次跑完）；
+        正在连推的请求会在下一拍前看到意向并中止，重置随后取得批次锁与拍级锁，
+        在「当前拍结束后」清空会话并返回第 0 拍快照。
+        """
+        with self._ctl:
+            self._reset_waiters += 1
+        applied = False
+        try:
+            with self._reset_lock:
+                with self._batch_lock:
+                    with self.lock:
+                        # 拍级锁在手：当前拍已结束，且不会再开始新的一拍。
+                        pre_reset = self.sim.snapshot()
+                        self.sim.reset(new_config)
+                        with self._ctl:
+                            old_epoch = self._epoch
+                            self._epoch += 1
+                            self._pre_reset_snapshots[old_epoch] = pre_reset
+                            # 只保留最近 256 份快照；重置频率极低，避免无界增长。
+                            if len(self._pre_reset_snapshots) > 256:
+                                for key in sorted(self._pre_reset_snapshots)[:-256]:
+                                    del self._pre_reset_snapshots[key]
+                            # 落库完成即撤销意向：此后到达的推进请求属于新会话。
+                            self._reset_waiters -= 1
+                            applied = True
+                        return self.sim.snapshot()
+        finally:
+            if not applied:
+                with self._ctl:
+                    self._reset_waiters -= 1
+
+    # ------------------------------------------------------------------ ticks
+    def arrival_token(self) -> tuple[int, bool]:
+        """在请求**到达时**记录会话时代号与重置意向（由 HTTP 中间件调用）。
+
+        在异步中间件里取号，早于同步路由进入线程池，能可靠区分「重置前已在排队
+        的旧推进请求」，即使线程池繁忙导致路由启动延后也不会误判。
+        """
+        with self._ctl:
+            return self._epoch, self._reset_waiters > 0
+
+    def advance(self, count: int, token: Optional[tuple[int, bool]] = None) -> dict:
+        """推进 ``count`` 拍；若期间发生重置则中止并回报已完成部分。"""
+        my_epoch, reset_at_arrival = token if token is not None else self.arrival_token()
+        if reset_at_arrival:
+            # 请求到达时重置已在意向中：属于旧会话的排队请求，直接取消。
+            return self._aborted(0, [], None, my_epoch)
+
+        with self._batch_lock:
+            with self._ctl:
+                reset_waiting = self._reset_waiters > 0 or self._epoch != my_epoch
+            if reset_waiting:
+                return self._aborted(0, [], None, my_epoch)
+
+            reports: list[dict] = []
+            last_snapshot: Optional[dict] = None
+            aborted = False
+            for _ in range(count):
+                # 拍前检查：重置意向已置位或会话已换代 -> 跳过剩余拍。
+                with self._ctl:
+                    stop = self._reset_waiters > 0 or self._epoch != my_epoch
+                if stop:
+                    aborted = True
+                    break
+                with self.lock:
+                    # 抢到拍级锁后再确认一次，避免重置在上一次检查之后插队。
+                    with self._ctl:
+                        stop = self._reset_waiters > 0 or self._epoch != my_epoch
+                    if stop:
+                        aborted = True
+                        break
+                    report = self.sim.advance_tick()
+                    reports.append(report.to_dict())
+                    last_snapshot = self.sim.snapshot()
+
+            if aborted:
+                return self._aborted(len(reports), reports, last_snapshot, my_epoch)
+            # 无重置的正常完成：保持原回包格式（advanced / reports / state）。
+            return {
+                "advanced": len(reports),
+                "reports": reports,
+                "state": last_snapshot,
+            }
+
+    def _aborted(
+        self,
+        advanced: int,
+        reports: list[dict],
+        last_snapshot: Optional[dict],
+        my_epoch: int,
+    ) -> dict:
+        return {
+            "advanced": advanced,
+            "reports": reports,
+            "state": self._abort_snapshot(last_snapshot, my_epoch),
+            "aborted": True,
+            "abort_reason": "session_reset",
+        }
+
+    def _abort_snapshot(self, last_snapshot: Optional[dict], my_epoch: int) -> dict:
+        """被中止请求应看到的「重置前」快照。
+
+        已跑过的拍直接取最后一拍后的快照（它停在重置之前）；一拍照都没跑的排队
+        请求取该会话被重置时的快照，绝不暴露新会话的状态。
+        """
+        if last_snapshot is not None:
+            return last_snapshot
+        # 锁序：先拍级状态锁再协调锁；只做读取，复制字典避免外部修改。
+        with self.lock:
+            with self._ctl:
+                if self._epoch != my_epoch:
+                    pre = self._pre_reset_snapshots.get(my_epoch)
+                    if pre is not None:
+                        return pre
+                return self.sim.snapshot()
+
+
+runtime = SessionRuntime(sim)
+# 兼容原路由写法：单步操作的原子锁即拍级状态锁。
+lock = runtime.lock
 
 app = FastAPI(
     title="PFC 单出口：暂停 / 隔离 / 恢复演练",
@@ -46,7 +206,14 @@ app = FastAPI(
         "- 两级占用合计始终不超过总缓存帧数。\n"
         "- 隔离前不得丢弃已接收帧；隔离后拒收新存储帧，并可丢弃积压存储帧腾位。\n"
         "- 暂停续延沿用已等待拍数；恢复观察期内再次暂停则恢复计时清零重算。\n"
-        "- 所有帧的拒收 / 丢弃 / 发送均有记录，可经 `GET /frames` 与 `GET /events` 查询。"
+        "- 所有帧的拒收 / 丢弃 / 发送均有记录，可经 `GET /frames` 与 `GET /events` 查询。\n\n"
+        "**连推与重置的交接**\n"
+        "- `POST /reset` 在当前拍结束后生效，跳过连推剩余的拍；重置立即返回第 0 拍快照。\n"
+        "- 被中止的 `/tick` 回包带 `aborted=true`、`abort_reason=\"session_reset\"`、"
+        "`advanced`（已完成拍数）、`reports`（已完成各拍报告）与重置前 `state` 快照。\n"
+        "- 重置时仍在排队的旧推进请求同样被取消（`advanced=0`），不会给新会话加拍。\n"
+        "- 重置返回后即可复用帧号并推进新会话，无需等待旧回包；无重置时多个推进请求依次执行，"
+        "回包格式不变（`advanced` / `reports` / `state`）。"
     ),
     docs_url="/docs",
     redoc_url="/redoc",
@@ -68,6 +235,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _capture_tick_arrival(request, call_next):
+    """为推进请求在**到达时**取会话时代号，作为旧请求判废依据。
+
+    中间件是异步代码、早于同步路由进入线程池执行；线程池繁忙时排队的请求也能
+    正确识别自己属于哪一个会话，避免把「重置前排队」误当成新会话的推进。
+    """
+    if request.method == "POST" and request.url.path == "/tick":
+        request.state.tick_token = runtime.arrival_token()
+    return await call_next(request)
 
 
 @app.exception_handler(DrillError)
@@ -112,19 +291,22 @@ def put_config(cfg: ConfigIn) -> dict:
         return sim.snapshot()
 
 
-@app.post("/reset", tags=["配置与会话"], summary="重置整个演练会话（可附带新参数）")
+@app.post(
+    "/reset",
+    tags=["配置与会话"],
+    summary="重置整个演练会话（可附带新参数；当前拍结束后生效）",
+)
 def reset_session(body: Optional[ResetIn] = Body(default=None)) -> dict:
-    with lock:
-        new_config = None
-        if body is not None and body.config is not None:
-            c = body.config
-            new_config = Config(
-                buffer_capacity=c.buffer_capacity,
-                trigger_ticks=c.trigger_ticks,
-                recovery_ticks=c.recovery_ticks,
-            )
-        sim.reset(new_config)
-        return sim.snapshot()
+    new_config = None
+    if body is not None and body.config is not None:
+        c = body.config
+        new_config = Config(
+            buffer_capacity=c.buffer_capacity,
+            trigger_ticks=c.trigger_ticks,
+            recovery_ticks=c.recovery_ticks,
+        )
+    # 重置在当前拍结束后生效：连推中的请求会中止剩余拍，排队的旧推进请求被取消。
+    return runtime.reset(new_config)
 
 
 # --------------------------------------------------------------------- frames
@@ -175,17 +357,23 @@ def resume_storage() -> dict:
 
 
 # ---------------------------------------------------------------------- tick
-@app.post("/tick", tags=["拍推进"], summary="推进一拍（可带 count 连推多拍）")
+@app.post(
+    "/tick",
+    tags=["拍推进"],
+    summary="推进一拍（可带 count 连推多拍；被重置中止时标记 aborted）",
+    responses={
+        200: {
+            "description": "正常完成返回 advanced / reports / state；连推中遇重置返回同字段的子集并附加 aborted=true"
+        }
+    },
+)
 def advance_tick(
+    request: Request,
     count: int = Query(default=1, ge=1, le=1000, description="连续推进的拍数，默认 1（逐拍演练）"),
 ) -> dict:
-    with lock:
-        reports = [report.to_dict() for report in sim.advance_ticks(count)]
-        return {
-            "advanced": len(reports),
-            "reports": reports,
-            "state": sim.snapshot(),
-        }
+    # 连推时每拍结束释放拍级锁，使重置能在拍间插队并在当前拍结束后生效；
+    # 若被重置中止，响应带 aborted=true、已完成拍数、各拍报告与重置前快照。
+    return runtime.advance(count, token=getattr(request.state, "tick_token", None))
 
 
 # ----------------------------------------------------------------- isolation
