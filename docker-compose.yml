@@ -1,0 +1,31 @@
+services:
+  pfc-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pfc-egress-drill:1.0.0
+    container_name: pfc-egress-drill
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+      interval: 5s
+      timeout: 4s
+      start_period: 6s
+      retries: 12
+    restart: unless-stopped
+
+  # 可选：在容器内运行纯标准库核心自测（含暂停续期、恢复中再次暂停两个 mandated 场景）
+  # 用法：docker compose --profile selftest run --rm selftest
+  selftest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pfc-egress-drill:1.0.0
+    container_name: pfc-egress-drill-selftest
+    profiles: ["selftest"]
+    command: ["python", "scripts/self_test.py"]

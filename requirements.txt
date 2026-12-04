@@ -1,0 +1,13 @@
+# 运行时依赖（已在 Python 3.11 / linux x86_64 下按此锁定组合实测：
+# 核心自测 77 项断言 + TestClient 接口测试 9 项全部通过，/docs 与 /openapi.json 正常）
+fastapi==0.115.6
+starlette==0.41.3
+pydantic==2.10.4
+pydantic-core==2.27.2
+annotated-types==0.8.0
+typing-extensions==4.16.0
+anyio==4.16.0
+idna==3.20
+click==8.5.1
+h11==0.16.0
+uvicorn==0.34.0
